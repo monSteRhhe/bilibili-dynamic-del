@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Bili.Dynamic.AutoDel
 // @namespace    https://github.com/
-// @version      2026.06.01
+// @version      2026.11.10
 // @description  删除B站转发的已开奖动态和源动态已被删除的动态。
 // @author       monSteRhhe
 // @match        http*://*.bilibili.com/*
+// @noframes
 // @icon         https://www.bilibili.com/favicon.ico
 // @grant        GM_info
 // @grant        GM_addStyle
@@ -157,6 +158,9 @@
      * 隐藏并销毁进度条
      */
     function hideProgress() {
+        // 无论是否创建了进度条元素都要复位运行状态，
+        // 否则「显示进度条面板」关闭时 active 会永远残留为 true。
+        progressState.active = false;
         if (!progressState.el) return;
         progressState.el.classList.add('hide');
         setTimeout(() => {
@@ -164,7 +168,6 @@
                 progressState.el.parentNode.removeChild(progressState.el);
             }
             progressState.el = null;
-            progressState.active = false;
         }, 350);
     }
 
@@ -1025,6 +1028,48 @@
     }
 
     /**
+     * 菜单命令防重复触发
+     *
+     * 未限制 frame 时，脚本会在 B 站页面的多个 frame 中重复注入并各自注册
+     * 一份菜单命令；部分脚本管理器也会把一次点击派发给多个同名回调。
+     * 结果是 start() 被连续执行两次：第一次走完「起始日期 → 结束日期 →
+     * 关键词」并启动任务，第二次又从头弹出起始日期输入框。
+     * 这里做三层防护：
+     *   1. 已有任务在运行 -> 直接忽略（同时避免并发扫描 / 重复删除）
+     *   2. 同模式流程刚刚结束 -> 判定为同一次点击的重复回调
+     *   3. 用 GM 值共享标记，覆盖多个脚本实例各自持有变量的情况
+     */
+    let lastFlowEnd = { mode: '', time: 0 };
+    const FLOW_GUARD_MS = 800;
+
+    function runMenuCommand(mode) {
+        let now = Date.now();
+
+        if (progressState.active) {
+            sendNotification('已有任务正在执行，请等待完成后再操作。');
+            return false;
+        }
+
+        let shared = String(GM_getValue('last-menu-flow', '') || '').split('|');
+        if (shared[0] === mode && now - Number(shared[1]) < FLOW_GUARD_MS) {
+            return false;
+        }
+        if (lastFlowEnd.mode === mode && now - lastFlowEnd.time < FLOW_GUARD_MS) {
+            return false;
+        }
+
+        try {
+            return start(mode);
+        } finally {
+            // 记的是「流程结束」时间：prompt 会阻塞线程，重复回调是在
+            // 第一个流程返回之后才执行的，用点击开始时间做去重会失效。
+            let end = Date.now();
+            lastFlowEnd = { mode: mode, time: end };
+            GM_setValue('last-menu-flow', mode + '|' + end);
+        }
+    }
+
+    /**
      * 启动
      * @param {string} mode 选择的模式
      */
@@ -1043,20 +1088,22 @@
                 }
             }
             if (mode == 'days_ago') {
-                input = prompt('请输入想要删除多少天前的动态 (整数即可) :');
-                if (!isNaN(input)) {
-                    sendNotification('输入错误！')
+                let days = prompt('请输入想要删除多少天前的动态 (整数即可) :');
+                //* 原判断 !isNaN(input) 写反了：输入合法整数反而会被判为错误
+                if (days == null || !/^\d+$/.test(days.trim())) {
+                    sendNotification('输入错误！请输入整数天数。');
                     return false;
                 }
+                input = days.trim();
             }
             if (mode == 'range_keyword') {
-                let startDate = prompt('请输入起始日期 (格式 YYYY-MM-DD，如 2024-01-01) :');
-                if (!startDate || !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+                let startDate = (prompt('请输入起始日期 (格式 YYYY-MM-DD，如 2024-01-01) :') || '').trim();
+                if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
                     sendNotification('起始日期格式错误！');
                     return false;
                 }
-                let endDate = prompt('请输入结束日期 (格式 YYYY-MM-DD，如 2024-12-31) :');
-                if (!endDate || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+                let endDate = (prompt('请输入结束日期 (格式 YYYY-MM-DD，如 2024-12-31) :') || '').trim();
+                if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
                     sendNotification('结束日期格式错误！');
                     return false;
                 }
@@ -1064,8 +1111,13 @@
                     sendNotification('起始日期不能晚于结束日期！');
                     return false;
                 }
-                let keyword = prompt('请输入关键词 (可留空，留空则不限制关键词，多个关键词用英文逗号分隔) :') || '';
-                input = { startDate, endDate, keyword: keyword.trim() };
+                //* 点「取消」返回 null，与留空等价，都表示不限制关键词
+                let keywordInput = prompt('请输入关键词 (可留空或点「取消」表示不限制，多个关键词用英文逗号分隔) :');
+                input = {
+                    startDate: startDate,
+                    endDate: endDate,
+                    keyword: keywordInput == null ? '' : keywordInput.trim()
+                };
             }
 
             getDynamics(duid, '', mode, input);
@@ -1076,28 +1128,28 @@
      * 删除源动态已开奖 / 已删除对应的转发动态
      */
     GM_registerMenuCommand('自动判断', () => {
-        start('auto');
+        runMenuCommand('auto');
     })
 
     /**
      * 删除源动态用户名 / UID对应的转发动态
      */
     GM_registerMenuCommand('指定用户', () => {
-        start('user');
+        runMenuCommand('user');
     })
 
     /**
      * 删除X天前发布的源动态对应的转发动态
      */
     GM_registerMenuCommand('删除X天前的转发动态', () => {
-        start('days_ago');
+        runMenuCommand('days_ago');
     })
 
     /**
      * 按日期范围和关键词删除转发动态
      */
     GM_registerMenuCommand('日期范围+关键词', () => {
-        start('range_keyword');
+        runMenuCommand('range_keyword');
     })
 
     /**
